@@ -155,8 +155,8 @@ It does steps 2–4 of section 2 and step 2 of section 2.1 for you: downloads th
 release into `Plugins/FoundryFSDK/`, adds the plugin entry to the `.uproject`, writes
 `Source/<Game>Server.Target.cs`, pins the network protocol version in your primary game module
 (section 3.4), and writes the `.foundry/config.yml` + `Docker/Dockerfile` that section 6 ships
-with. It never overwrites a file you already have. You still add `"FoundryFSDK"` to your
-`Build.cs`, regenerate project files and build.
+with. It never overwrites a file you already have. It also adds `"FoundryFSDK"` to your
+game module's `Build.cs`. You still regenerate project files and build.
 
 Everything below uses `MyGame` as the project name — substitute yours.
 
@@ -318,7 +318,7 @@ loop; `UFMMSSubsystem` is the recommended surface.
 
 #### Matchmaking wait — the server tells you *why*, not just "still searching"
 
-While a ticket is `QUEUED`, fid attaches a `wait` object to every poll response (`fsdk_ticket_wait`
+While a ticket is `QUEUED`, the platform attaches a `wait` object to every poll response (`fsdk_ticket_wait`
 in the C ABI, `FFoundryTicketWait` on `UFoundryFSDKSubsystem::OnPollMatchComplete`):
 
 | `EFoundryWaitReason` | Meaning | `UFMMSSubsystem` phase |
@@ -420,7 +420,7 @@ void AMyGameMode::BeginPlay()
     Super::BeginPlay();
 
 #if UE_SERVER
-    // Where the match tokens' public keys live (auth-efga JWKS) and where the local
+    // Where the match tokens' public keys live (the platform's JWKS) and where the local
     // lifecycle sidecar listens. Both are handed to the container by the platform;
     // the defaults are right for Foundry hosting.
     FString AuthBase = TEXT("https://auth.foundryplatform.app");
@@ -547,17 +547,28 @@ platform injects a shim into your container image that speaks the same four rout
 the GameLift Server SDK outward. Your image needs no Agones or GameLift code.
 
 **Your server must exit when the match is over.** Foundry does not stop a server because a
-match ended; it stops, and stops counting as usage, when your process exits. Request exit
-yourself when the match is done and the players have left, and keep the `ShouldExit()` poll
-above as the backstop. Two more calls on `FFoundryFSDKServer`:
+match ended. Left alone it keeps running, and keeps counting as usage, until your process exits.
+Request exit yourself when the match is done and the players have left, and keep the
+`ShouldExit()` poll above as the backstop. The platform stops a server itself only when you
+press Stop or Drain for it in the console, or when the game's monthly budget is reached.
+
+**One map per server process.** The sample calls `Shutdown()` from the game mode's `EndPlay`,
+and `EndPlay` also runs when the server changes map. A server that travels between maps (lobby
+to arena, next round) would end its session there. Such a game keeps `FoundryServer` on an
+object that outlives the map, such as the `UGameInstance`, and calls `Shutdown()` only when
+`EndPlayReason` is `EEndPlayReason::Quit`.
+
+Two more calls on `FFoundryFSDKServer`:
 
 | Call | What it does |
 |---|---|
 | `SetIdlePolicy(IdleSeconds, bRequireAllocated = true)` | Changes the idle-empty policy. The default is on: an allocated server that reports zero players for 300 seconds winds down. `IdleSeconds <= 0` turns it off. Leave `bRequireAllocated` true, or a warm server waiting for its first match would shut itself down for being empty. |
 | `IsAllocated()` | True once a match has been placed on this server. |
 
-The policy only arms if you pass the player count to `Health(...)`, and the plugin never exits
-the process itself: `ShouldExit()` turning true is your cue to call `RequestExit`.
+The policy only arms if you pass the player count to `Health(...)` and keep the
+`IsDrainRequested()` poll from the sample: that poll is also how the plugin learns a match has
+been placed. The plugin never exits the process itself: `ShouldExit()` turning true is your cue
+to call `RequestExit`.
 
 ### 3.4 Do this on day one: pin the network protocol version
 
@@ -594,6 +605,10 @@ This replaces the `IMPLEMENT_PRIMARY_GAME_MODULE(FDefaultGameModuleImpl, ...)` l
 project wizard generated. (Conquest: `Source/Conquest/Conquest.cpp`.)
 
 ### 3.5 Steam sign-in
+
+**Not available yet.** Steam sign-in is switched off on the platform and its calls are not in
+any released plugin (0.8.0 is the latest). This section describes what is coming; do not plan a
+launch around it until a release note says it shipped.
 
 A game sold on Steam signs its players in with their Steam account instead of the Foundry
 launcher. Steam sign-in must be set up for your game on the Foundry side first. The player token
@@ -859,7 +874,7 @@ pending struct; an APPLY button commits them all at once - Audio/Interface/Contr
 It also gave the whole kit its own **tooltip pill** (`UFoundryTooltip`), replacing the engine's
 default tooltip bubble wherever a kit widget (or a game widget that opts in) sets `ToolTipText`.
 Neither the menus nor the dialog add/remove themselves from the viewport - they ask the host
-through `IFoundryMenuHost` (below). S4 added a platform READY flag to party membership (fid party
+through `IFoundryMenuHost` (below). S4 added a platform READY flag to party membership (platform party
 member -> fsdk-core `fsdk_party_member.ready` -> `UFoundryFSDKSubsystem::SetPartyReady` ->
 `UFoundrySocialSubsystem::SetReady`/`IsSelfReady`/`IsLeader`) and the **party nameplate** family
 (`UFoundryPartyNameplate`): the drawer's party rows show a ready check next to the name
@@ -880,7 +895,7 @@ matchmaking cluster follow in the same shape.
 | `IFoundryMenuHost` | `FoundryFSDKUI` | The seam between the kit's menus and your player controller - see below. |
 | `UFoundryUIWidgetBase` | `FoundryFSDKUI` | `Show` / `SetText` / `UseHandCursor` helpers, `PlayOrTween` (plays a bound `UWidgetAnimation` when the WBP has one, else a code tween - every default animates with no Sequencer work, and a hand-authored animation wins when present), `FindMenuHost()` (the owning player controller when it implements `IFoundryMenuHost`, else null + a one-time WARN), `ApplyKitTooltips(Widget)` (wraps every ToolTipText already set on Widget's tree in a `UFoundryTooltip` pill - called automatically from here for every kit widget; call it yourself for a non-kit widget, e.g. Goo Crew's lobby), `SetKitToolTip(Target, Text)` (the runtime counterpart, for a tooltip whose text changes later), `bRetakeFocusOnClick` (protected - a click on a non-focusable backdrop still lets Escape close the widget afterward; the pause menu, confirm dialog and settings menu turn it on), and `OpenConfirmDialog(...)` (creates + pushes a `UFoundryConfirmDialog` through the host - the shared "confirm before a destructive action" seam the pause menu and the settings menu's RESET ALL both go through; the caller binds `OnConfirmed`/`OnCancelled`). |
 | `UFoundryTooltip` | `FoundryFSDKUI` | The kit's own tooltip pill - a small `LabelText` (`SetLabel`) wrapped around whatever `ApplyKitTooltips`/`SetKitToolTip` are asked to show, replacing the engine's default tooltip bubble everywhere in the kit. |
-| `UFoundryUISettings` | Project Settings > Plugins > Foundry UI | `AccountUrl` (the Manage account link), the ten default widget classes incl. `DefaultPartyNameplate`/`DefaultTooltip` (`TSoftClassPtr`, point them at your copies to restyle), the palette (`FFoundryUIPalette`), the audio refs (`SoundMix`/`MasterSoundClass`/`MusicSoundClass`/`SFXSoundClass`), `RebindableContexts` (the Enhanced Input mapping contexts the Controls section lists). |
+| `UFoundryUISettings` | Project Settings > Game > Foundry UI | `AccountUrl` (the Manage account link), the ten default widget classes incl. `DefaultPartyNameplate`/`DefaultTooltip` (`TSoftClassPtr`, point them at your copies to restyle), the palette (`FFoundryUIPalette`), the audio refs (`SoundMix`/`MasterSoundClass`/`MusicSoundClass`/`SFXSoundClass`), `RebindableContexts` (the Enhanced Input mapping contexts the Controls section lists). |
 | `Content/UI/Social/WBP_Foundry*` | plugin Content | The default Widget Blueprints (drawer, friend row, invite row, friend menu, party nameplate), GENERATED from a C++ spec by the editor commandlet below (trees in `Content/UI/Social/TREES.md`). Duplicate one into your project to restyle it; a duplicate keeps the parent class and every binding. |
 | `Content/UI/Menus/WBP_Foundry*` | plugin Content | `WBP_FoundryPauseMenu` / `WBP_FoundryConfirmDialog` / `WBP_FoundrySettingsMenu` / `WBP_FoundryKeybindRow` / `WBP_FoundryTooltip`, generated the same way (trees in `Content/UI/Menus/TREES.md`). |
 | `Content/UI/Icons/icon_*` | plugin Content | White glyphs tinted in UMG (paper plane, person +/-, block, group +/?, users, close, search, chevrons, check, crown). Sources + generator: `Tools/icons/make_icons.py` (Pillow). |
@@ -1080,6 +1095,11 @@ foundry fmms queue create --game goo-crew --mode-slug spread --display-name "Spr
 
 Foundry's own walkthrough of this pipeline is the **Goo Crew** series: Ep1 sign in, Ep2 host
 it, Ep3 match it, Ep4 ship it.
+
+### Not available yet
+
+- **Steam sign-in** (section 3.5).
+- **Putting a whole Steam lobby into one match.** Follows Steam sign-in.
 
 Need help? Open a ticket at <https://foundryplatform.app/help> or write to
 support@foundryplatform.app.
