@@ -832,7 +832,7 @@ foundry package --server --version 0.1.0               # Linux cook + docker bui
 foundry fcm push <the .tar> --type server --version 0.1.0 --game goo-crew
 #   -> prints the build id ("Uploaded build <id>"); keep it for the queue below.
 #   -> the platform scans the image. Once it is CLEAN, press Promote on that build in the console
-#      (your game -> Builds), signed in as the account that uploaded it: that is what provisions
+#      (Content Mesh -> your game -> Builds), signed in as the account that uploaded it: that is what provisions
 #      the game's own server fleet and puts the build on it. While your organization is new,
 #      Foundry reviews each promotion before it rolls out; the console shows it as waiting for
 #      review. A server version is never set through a channel.
