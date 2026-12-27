@@ -286,9 +286,10 @@ editor start signs in on its own — the same `OnLoginComplete` fires, your name
 your menu code runs unchanged. `foundry logout` forgets it; `foundry whoami`,
 `foundry findmatch <queue>`, `foundry cancel` are there too.
 
-This credential path exists **only in non-Shipping builds** (`FOUNDRY_FSDK_FID_AUTH`, set by
+This credential path is compiled **only into non-Shipping builds** (`FOUNDRY_FSDK_FID_AUTH`, set by
 `FoundryFSDK.Build.cs`). A Shipping client carries no login code at all — only the launcher
-handoff. That is the point. The handoff itself is exercised the first time your build is
+handoff. That is the point. (Setting the environment variable `FOUNDRY_FSDK_FID_AUTH=1` at build
+time compiles it into Shipping too; never ship a client built that way.) The handoff itself is exercised the first time your build is
 installed and launched from the launcher (a test-build install; see section 6).
 
 A game that wants to own the moment of sign-in (a splash first, say) passes
@@ -544,6 +545,19 @@ signature:
 GameLift.** The lifecycle calls go to a local sidecar on `127.0.0.1:9358`; on GameLift the
 platform injects a shim into your container image that speaks the same four routes inward and
 the GameLift Server SDK outward. Your image needs no Agones or GameLift code.
+
+**Your server must exit when the match is over.** Foundry does not stop a server because a
+match ended; it stops, and stops counting as usage, when your process exits. Request exit
+yourself when the match is done and the players have left, and keep the `ShouldExit()` poll
+above as the backstop. Two more calls on `FFoundryFSDKServer`:
+
+| Call | What it does |
+|---|---|
+| `SetIdlePolicy(IdleSeconds, bRequireAllocated = true)` | Changes the idle-empty policy. The default is on: an allocated server that reports zero players for 300 seconds winds down. `IdleSeconds <= 0` turns it off. Leave `bRequireAllocated` true, or a warm server waiting for its first match would shut itself down for being empty. |
+| `IsAllocated()` | True once a match has been placed on this server. |
+
+The policy only arms if you pass the player count to `Health(...)`, and the plugin never exits
+the process itself: `ShouldExit()` turning true is your cue to call `RequestExit`.
 
 ### 3.4 Do this on day one: pin the network protocol version
 
@@ -1031,6 +1045,7 @@ Then, in order:
 ```sh
 foundry package --server --version 0.1.0               # Linux cook + docker build + save -> <gameId>-server-0.1.0.tar
 #   -> prints the artifact path (a temp folder unless you pass --out <dir>).
+#      The server is always cooked in the Development configuration.
 foundry fcm push <the .tar> --type server --version 0.1.0 --game goo-crew
 #   -> prints the build id ("Uploaded build <id>"); keep it for the queue below.
 #   -> the platform scans the image. Once it is CLEAN, press Promote on that build in the console
@@ -1039,11 +1054,13 @@ foundry fcm push <the .tar> --type server --version 0.1.0 --game goo-crew
 #      Foundry reviews each promotion before it rolls out; the console shows it as waiting for
 #      review. A server version is never set through a channel.
 
-foundry keys generate && foundry keys register          # once: you sign your own releases;
-                                                        # Foundry never holds your private key
+foundry keys generate                                   # once: creates your signing key on this machine and
+                                                        # registers its public half; you sign your own
+                                                        # releases, Foundry never holds your private key
 foundry package --client --version 0.1.0               # Windows cook -> Saved/StagedBuilds/Windows
 foundry fcm publish Saved/StagedBuilds/Windows --version 0.1.0 --prerelease
-#   -> a private test build (the "snapshot" channel) you and your testers install from the launcher.
+#   -> a test build (the "snapshot" channel), not listed publicly, that you and your testers install
+#      from the launcher.
 #      Drop --prerelease when the release is public; move the pointer with `foundry fcm channel set`.
 #      (--managed = platform-held KMS signing, available once Foundry has enabled it for your org.)
 ```
@@ -1063,6 +1080,9 @@ foundry fmms queue create --game goo-crew --mode-slug spread --display-name "Spr
 
 Foundry's own walkthrough of this pipeline is the **Goo Crew** series: Ep1 sign in, Ep2 host
 it, Ep3 match it, Ep4 ship it.
+
+Need help? Open a ticket at <https://foundryplatform.app/help> or write to
+support@foundryplatform.app.
 
 ---
 
