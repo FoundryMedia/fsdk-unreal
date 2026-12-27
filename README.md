@@ -827,10 +827,15 @@ Set `ServerDefaultMap` (and `GameDefaultMap`) in `Config/DefaultEngine.ini` unde
 Then, in order:
 
 ```sh
-foundry package --server --version 0.1.0               # Linux cook + docker build + save -> <name>-0.1.0.tar
+foundry package --server --version 0.1.0               # Linux cook + docker build + save -> <gameId>-server-0.1.0.tar
+#   -> prints the artifact path (a temp folder unless you pass --out <dir>).
 foundry fcm push <the .tar> --type server --version 0.1.0 --game goo-crew
-#   -> the platform scans the image. Once it is CLEAN, set the SERVER channel in the console
-#      (Content Mesh -> your game): that is what provisions the game's own server fleet.
+#   -> prints the build id ("Uploaded build <id>"); keep it for the queue below.
+#   -> the platform scans the image. Once it is CLEAN, press Promote on that build in the console
+#      (your game -> Builds), signed in as the account that uploaded it: that is what provisions
+#      the game's own server fleet and puts the build on it. While your organization is new,
+#      Foundry reviews each promotion before it rolls out; the console shows it as waiting for
+#      review. A server version is never set through a channel.
 
 foundry keys generate && foundry keys register          # once: you sign your own releases;
                                                         # Foundry never holds your private key
@@ -842,11 +847,14 @@ foundry fcm publish Saved/StagedBuilds/Windows --version 0.1.0 --prerelease
 ```
 
 Create the matchmaking queue in the console (**Matchmaking → New queue**) or from the CLI. Its
-name — `<game-slug>/<mode-slug>` — is what `FindMatchAuthenticated` takes:
+name — `<game-slug>/<mode-slug>` — is what `FindMatchAuthenticated` takes. **The queue must name
+the server build it runs** — **Server build** in the console's queue editor, `--server-build` on the
+CLI, with the id `foundry fcm push` printed. A queue left without one cannot place a match for
+your game:
 
 ```sh
 foundry fmms queue create --game goo-crew --mode-slug spread --display-name "Spread" \
-  --teams 4 --team-size 12 --min-players 4 --backfill
+  --teams 4 --team-size 12 --min-players 4 --backfill --server-build <build-id>
 #   -> queue "goo-crew/spread": up to 4 teams of 12, a match starts at 4 players,
 #      later searchers join in progress.
 ```
@@ -864,8 +872,7 @@ call **only player-scoped routes** (sign-in probe, matchmaking, chat, social) an
 enforced server-side. The server endpoint a matched player receives is an **opaque rendezvous**
 (`ip:port` today, a relay later) and is useless without the platform-signed **match token** the
 server verifies before admitting anyone. The match-token verifier and OpenSSL are compiled
-**only** into the Server target — absent from the player binary, not merely unreachable. The
-full model is in `fsdk-core/SECURITY.md`.
+**only** into the Server target — absent from the player binary, not merely unreachable.
 
 ---
 
@@ -903,7 +910,7 @@ re-vendoring from `fsdk-core`, re-apply that gate — upstream does not carry it
 |---|---|
 | `AutoLoginFromLauncher` → `NotAuthenticated` in the editor | Expected: no launcher session. Use `-DevMode` + `foundry login` (section 3.1). |
 | Client joins, then immediately returns to the menu; server log says `CloseReason=Upgrade` | `ProjectVersion` mismatch in the net handshake. Section 3.4. |
-| Server log `PreLogin rejected: token validation failed` on every join | The server cannot reach the JWKS at `<FoundryAuthBase>/.well-known/jwks.json`, or the token was minted for another match. Check `-FoundryAuthBase` and the container's outbound HTTPS. |
+| Server log `ValidatePlayer rejected: ...` on every join | The server cannot reach the JWKS at `<FoundryAuthBase>/.well-known/jwks.json`, or the token was minted for another match. Check `-FoundryAuthBase` and the container's outbound HTTPS. |
 | `MyGameServer` is not a build target | The engine is a Launcher (binary) install, or the `Server.Target.cs` was added without regenerating project files. |
 | Container exits at once with `Refusing to run with the root privileges` | Run the server as a non-root user (the Dockerfile above). |
 | `foundry package --server`: `Dockerfile not found` / `COPY LinuxServer/` fails | The Dockerfile path is `server.dockerfile` in the config; the build context is `Saved/StagedBuilds/`, so every `COPY` source must live there. |
