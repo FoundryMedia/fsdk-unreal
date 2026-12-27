@@ -14,6 +14,7 @@
 #include "FoundryQueueKey.h"
 #include "FoundrySocialSubsystem.h"
 #include "Misc/AutomationTest.h"
+#include "UObject/Package.h" // GetTransientPackage as a UObject (not transitive in a game target)
 #include "TimerManager.h"
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFMMSMatchmakingStateTest, "FoundryFSDK.FMMS.MatchmakingStateMachine",

@@ -6,7 +6,9 @@
 // by the engine's HTTP module (which owns TLS). See FoundryFSDKTransport.cpp and
 // ../../fsdk-core/SECURITY.md.
 
+using System;
 using System.IO;
+using System.Linq;
 using UnrealBuildTool;
 
 public class FoundryFSDK : ModuleRules
@@ -47,6 +49,10 @@ public class FoundryFSDK : ModuleRules
 			"InputCore", // FKey/EKeys for the developer-console keybinds
 			"Slate",     // the curated console/overlay/netgraph widgets
 			"SlateCore",
+			"Json", // Steam sign-in: the session exchange body and answer
+			// Steam sign-in reaches Steam only through the generic interface. OnlineSubsystemSteam is NOT
+			// referenced: a game without it compiles, and LoginWithSteam reports that Steam is unavailable.
+			"OnlineSubsystem",
 		});
 
 		// Windows Credential Manager (CredWrite/Read/Delete) backs the secret-store
@@ -87,6 +93,61 @@ public class FoundryFSDK : ModuleRules
 			PrivateDefinitions.Add("FOUNDRY_FSDK_SERVER=1");
 			PrivateDependencyModuleNames.Add("OpenSSL"); // fills the RS256 verifier seam
 			PrivateDependencyModuleNames.Add("Json");     // parse the auth-efga JWKS document
+
+			// Steam join proof (ValidateSteamPlayer) is OPT-IN (WantsSteamServer), so a game without Steam never
+			// starts depending on libsteam_api. Without it the server refuses claimed Steam identities.
+			bool bSteam = WantsSteamServer(Target)
+				&& Directory.Exists(Path.Combine(Target.UEThirdPartySourceDirectory, "Steamworks"))
+				&& (Target.Platform == UnrealTargetPlatform.Mac
+					|| ((Target.Platform == UnrealTargetPlatform.Win64 || Target.Platform == UnrealTargetPlatform.Linux)
+						&& Target.Architecture == UnrealArch.X64));
+			PrivateDefinitions.Add("WITH_FOUNDRY_STEAM_SERVER=" + (bSteam ? "1" : "0"));
+			if (bSteam)
+			{
+				AddEngineThirdPartyPrivateStaticDependencies(Target, "Steamworks");
+			}
 		}
+	}
+
+	// True when this server target asks for Steam: ProjectDefinitions "FOUNDRY_WITH_STEAM=1" (or =0) decides,
+	// else whether the target or the .uproject enables OnlineSubsystemSteam (off by default in the engine).
+	private bool WantsSteamServer(ReadOnlyTargetRules Target)
+	{
+		foreach (string Definition in Target.ProjectDefinitions.Concat(Target.GlobalDefinitions))
+		{
+			if (Definition.StartsWith("FOUNDRY_WITH_STEAM="))
+			{
+				return Definition == "FOUNDRY_WITH_STEAM=1";
+			}
+		}
+
+		const string SteamPlugin = "OnlineSubsystemSteam";
+		if (Target.DisablePlugins.Contains(SteamPlugin))
+		{
+			return false;
+		}
+		if (Target.EnablePlugins.Contains(SteamPlugin))
+		{
+			return true;
+		}
+		if (Target.ProjectFile == null)
+		{
+			return false;
+		}
+		ExternalDependencies.Add(Target.ProjectFile.FullName); // toggling the plugin re-runs these rules
+
+		// Read the .uproject the way UBT's Plugins.IsPluginEnabledForTarget does.
+		bool bEnabled = false;
+		ProjectDescriptor Project = ProjectDescriptor.FromFile(Target.ProjectFile);
+		foreach (PluginReferenceDescriptor Reference in Project.Plugins ?? Array.Empty<PluginReferenceDescriptor>())
+		{
+			if (string.Equals(Reference.Name, SteamPlugin, StringComparison.OrdinalIgnoreCase) && !Reference.bOptional)
+			{
+				bEnabled = Reference.IsEnabledForPlatform(Target.Platform)
+					&& Reference.IsEnabledForTargetConfiguration(Target.Configuration)
+					&& Reference.IsEnabledForTarget(Target.Type);
+			}
+		}
+		return bEnabled;
 	}
 }

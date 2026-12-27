@@ -369,6 +369,7 @@ void UFoundryFSDKSubsystem::Deinitialize()
 		FTSTicker::GetCoreTicker().RemoveTicker(StartupAutoLoginTickHandle);
 		StartupAutoLoginTickHandle.Reset();
 	}
+	StopSteamSession();
 	// Chat first: stop the driver tick + detach the WS sink BEFORE the core state
 	// can go away (the sink holds only a weak ref, but a live tick must not race
 	// the teardown).
@@ -402,6 +403,11 @@ bool UFoundryFSDKSubsystem::InitializeClient(const FString& BaseUrl)
 		return false;
 	}
 	NewState->Client = NewClient;
+	if (Core.IsValid())
+	{
+		StopSteamSession(); // the replaced client takes its token with it
+	}
+	ClientApiBaseUrl = BaseUrl;
 
 	// Replace any prior state; its handles free once no worker still holds a ref.
 	Core = NewState;
@@ -2730,7 +2736,7 @@ void UFoundryFSDKSubsystem::TryResumeSession()
 	}
 
 	TWeakObjectPtr<UFoundryFSDKSubsystem> WeakThis(this);
-	Async(EAsyncExecution::Thread, [CoreRef, WeakThis]()
+	Async(EAsyncExecution::Thread, [CoreRef, WeakThis, Serial = SteamLoginSerial]()
 	{
 		fsdk_result R;
 		FString DisplayName, FoundryId, Username;
@@ -2749,9 +2755,10 @@ void UFoundryFSDKSubsystem::TryResumeSession()
 			}
 		}
 		const EFoundryFsdkResult Result = ToBlueprintResult(R);
-		AsyncTask(ENamedThreads::GameThread, [WeakThis, Result, DisplayName, FoundryId, Username]()
+		AsyncTask(ENamedThreads::GameThread, [WeakThis, Result, DisplayName, FoundryId, Username, Serial]()
 		{
-			if (UFoundryFSDKSubsystem* Self = WeakThis.Get())
+			UFoundryFSDKSubsystem* Self = WeakThis.Get();
+			if (Self != nullptr && Self->SteamLoginSerial == Serial)
 			{
 				Self->ApplyLoginResult(Result, DisplayName, FoundryId, Username);
 			}
@@ -2838,14 +2845,14 @@ bool UFoundryFSDKSubsystem::StartAutoLogin()
 	}
 	bAutoLoginInFlight = true;
 	TWeakObjectPtr<UFoundryFSDKSubsystem> WeakThis(this);
-	Async(EAsyncExecution::Thread, [WeakThis]()
+	Async(EAsyncExecution::Thread, [WeakThis, Serial = SteamLoginSerial]()
 	{
 		FString Token;
 		const bool bGot = FoundryFSDKReadLauncherToken(Token) && !Token.IsEmpty();
-		AsyncTask(ENamedThreads::GameThread, [WeakThis, bGot, Token]()
+		AsyncTask(ENamedThreads::GameThread, [WeakThis, bGot, Token, Serial]()
 		{
 			UFoundryFSDKSubsystem* Self = WeakThis.Get();
-			if (Self == nullptr)
+			if (Self == nullptr || Self->SteamLoginSerial != Serial) // LoginWithSteam took over
 			{
 				return;
 			}
@@ -2883,6 +2890,7 @@ void UFoundryFSDKSubsystem::SetPlayerToken(const FString& PlayerToken)
 	// used to broadcast an empty name -> games showed a placeholder). A token FID
 	// doesn't recognize (true BYO) just fails the probe and broadcasts Ok with an
 	// empty name - exactly the old behavior.
+	StopSteamSession(); // this token replaces a Steam sign-in
 	TSharedPtr<FFsdkCoreState, ESPMode::ThreadSafe> CoreRef = EnsureClient();
 	if (!CoreRef.IsValid() || CoreRef->Client == nullptr)
 	{
@@ -2902,7 +2910,7 @@ void UFoundryFSDKSubsystem::SetPlayerToken(const FString& PlayerToken)
 	}
 
 	TWeakObjectPtr<UFoundryFSDKSubsystem> WeakThis(this);
-	Async(EAsyncExecution::Thread, [CoreRef, WeakThis]()
+	Async(EAsyncExecution::Thread, [CoreRef, WeakThis, Serial = SteamLoginSerial]()
 	{
 		FString DisplayName, FoundryId, Username;
 		{
@@ -2918,11 +2926,45 @@ void UFoundryFSDKSubsystem::SetPlayerToken(const FString& PlayerToken)
 				}
 			}
 		}
-		AsyncTask(ENamedThreads::GameThread, [WeakThis, DisplayName, FoundryId, Username]()
+		AsyncTask(ENamedThreads::GameThread, [WeakThis, DisplayName, FoundryId, Username, Serial]()
 		{
-			if (UFoundryFSDKSubsystem* Self = WeakThis.Get())
+			UFoundryFSDKSubsystem* Self = WeakThis.Get();
+			if (Self != nullptr && Self->SteamLoginSerial == Serial)
 			{
 				Self->ApplyLoginResult(EFoundryFsdkResult::Ok, DisplayName, FoundryId, Username);
+			}
+		});
+	});
+}
+
+void UFoundryFSDKSubsystem::SetSteamPlayerToken(const FString& Token, TFunction<void(bool bSet)> OnDone)
+{
+	TSharedPtr<FFsdkCoreState, ESPMode::ThreadSafe> CoreRef = EnsureClient();
+	if (!CoreRef.IsValid() || CoreRef->Client == nullptr)
+	{
+		OnDone(false);
+		return;
+	}
+	TWeakObjectPtr<UFoundryFSDKSubsystem> WeakThis(this);
+	Async(EAsyncExecution::Thread,
+		[CoreRef, WeakThis, Token, Epoch = SteamEpoch, Expected = SteamEpoch->GetValue(),
+		 OnDone = MoveTemp(OnDone)]() mutable
+	{
+		bool bSet = false;
+		{
+			FScopeLock Lock(&CoreRef->CS);
+			// A newer sign-in bumps the epoch BEFORE it takes this lock: never overwrite its token.
+			if (Epoch->GetValue() == Expected)
+			{
+				const FTCHARToUTF8 TokenUtf8(*Token);
+				bSet = fsdk_set_player_token(CoreRef->Client, TokenUtf8.Get()) == FSDK_OK;
+			}
+		}
+		AsyncTask(ENamedThreads::GameThread, [WeakThis, bSet, OnDone = MoveTemp(OnDone)]()
+		{
+			if (WeakThis.IsValid())
+			{
+				OnDone(bSet);
 			}
 		});
 	});

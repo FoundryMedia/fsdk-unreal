@@ -13,6 +13,7 @@
 #include "Engine/GameInstance.h"
 #include "FoundryBootSplashSubsystem.h"
 #include "Misc/AutomationTest.h"
+#include "UObject/Package.h" // GetTransientPackage as a UObject (not transitive in a game target)
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFoundryBootSplashSubsystemTest, "FoundryFSDKUI.BootSplash.SubsystemFlag",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ClientContext | EAutomationTestFlags::ProductFilter)

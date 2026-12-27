@@ -579,6 +579,208 @@ IMPLEMENT_PRIMARY_GAME_MODULE(FMyGameModule, MyGame, "MyGame");
 This replaces the `IMPLEMENT_PRIMARY_GAME_MODULE(FDefaultGameModuleImpl, ...)` line the
 project wizard generated. (Conquest: `Source/Conquest/Conquest.cpp`.)
 
+### 3.5 Steam sign-in
+
+A game sold on Steam signs its players in with their Steam account instead of the Foundry
+launcher. Steam sign-in must be set up for your game on the Foundry side first. The player token
+it yields does **matchmaking only**: no friends, chat or other account features.
+
+This path has not yet been run end to end against Steam. Test it with Valve's public app id
+`480` and a signed-in Steam client before you ship it.
+
+**Both builds.** Enable the `OnlineSubsystemSteam` plugin in your `.uproject` and configure it:
+
+```ini
+; Config/DefaultEngine.ini
+[OnlineSubsystemSteam]
+bEnabled=true
+SteamDevAppId=480            ; your app id
+GameServerQueryPort=27015
+GameVersion=1.0.0.0
+```
+
+and name the game (the catalog slug):
+
+```ini
+; Config/DefaultGame.ini - or Project Settings > Foundry UI > Game Slug
+[/Script/FoundryFSDKUI.FoundryUISettings]
+GameSlug=my-game
+```
+
+**Client: one call.**
+
+```cpp
+Fsdk->LoginWithSteam([](bool bSuccess, const FString& Error)
+{
+    // bSuccess: matchmake with FindMatchAuthenticated. Otherwise show Error.
+});
+```
+
+(Blueprint: **Login With Steam**, category *Foundry | Auth*.) The plugin renews the token before
+it expires and after a matchmaking `401`, and `UFMMSSubsystem` adds the Steam ticket to the
+travel URL by itself. A game that travels on its own appends
+`GetSteamTravelOption(MatchToken)` after `?token=`. Use `FindMatchAuthenticated`, not
+`FindMatch`, which replaces the signed-in client. Steam is not available in Play In Editor:
+use a Standalone game. `LoginWithSteam` replaces the automatic launcher sign-in: a build that also
+runs from the Foundry launcher calls `AutoLoginFromLauncher` when it fails. If a renewal comes
+too late (a PC that slept), **On Steam Session Changed** fires: queued tickets are gone, so queue
+again.
+
+**Server: opt in.** Steam support is compiled into a server only when your project (or your
+Server target) enables `OnlineSubsystemSteam`, so a game without Steam never depends on
+`libsteam_api.so`. If the plugin arrives only as another plugin's dependency, say so yourself in
+`<Project>Server.Target.cs` (`=0` forces it off):
+
+```cs
+ProjectDefinitions.Add("FOUNDRY_WITH_STEAM=1");
+```
+
+**Server: prove the SteamID at join.** The SteamID in a match token is only a claim until Steam
+confirms it, and stock `OnlineSubsystemSteam` does not tie its own ticket check to the player
+who logs in. `ValidateSteamPlayer` does: it checks the match token, then for a Steam player
+holds the join until Steam accepts a ticket for exactly that SteamID. Non-Steam players pass on
+the match token alone.
+
+**`ValidatePlayer` on its own refuses a claimed SteamID** (subject `steam:<id>~<nonce>`), so the
+`PreLogin` of section 3.3 turns every such Steam player away: it admits one only while Steam's
+session from `ValidateSteamPlayer` is held for that same subject. The order for a Steam player:
+
+1. `PreLoginAsync` calls `ValidateSteamPlayer` (Steam accepts the ticket).
+2. `InitNewPlayer` may call `ValidatePlayer` for the name and team, as before.
+3. `PostLogin` calls `ConfirmPlayerJoined`, which keeps the session until `Logout`.
+
+The Steam game server API must be **logged on** before the first join. The plugin does not do
+that for you: create a session when the server starts.
+
+```cpp
+// needs "OnlineSubsystem" in your game module's dependencies
+#include "OnlineSubsystem.h"
+#include "OnlineSessionSettings.h"
+#include "Interfaces/OnlineSessionInterface.h"
+
+if (IOnlineSubsystem* Steam = IOnlineSubsystem::Get(TEXT("STEAM")))
+{
+    FOnlineSessionSettings Settings;
+    Settings.bIsDedicated = true;
+    Settings.bIsLANMatch = false;
+    Settings.bUsesPresence = false;
+    Settings.bUseLobbiesIfAvailable = false;
+    Settings.NumPublicConnections = 16;
+    Steam->GetSessionInterface()->CreateSession(0, NAME_GameSession, Settings);
+}
+```
+
+Then replace section 3.3's `PreLogin` override with `PreLoginAsync`, and end the Steam session
+when a player leaves:
+
+```cpp
+// MyGameMode.h, next to FoundryServer
+virtual void PreLoginAsync(const FString& Options, const FString& Address,
+                           const FUniqueNetIdRepl& UniqueId,
+                           const FOnPreLoginCompleteDelegate& OnComplete) override;
+virtual void PostLogin(APlayerController* NewPlayer) override;
+virtual void Logout(AController* Exiting) override;
+
+TMap<TWeakObjectPtr<AController>, uint64> SteamPlayers;
+```
+
+```cpp
+// MyGameMode.cpp
+void AMyGameMode::PreLoginAsync(const FString& Options, const FString& Address,
+                                const FUniqueNetIdRepl& UniqueId,
+                                const FOnPreLoginCompleteDelegate& OnComplete)
+{
+    FString ErrorMessage;
+    Super::PreLogin(Options, Address, UniqueId, ErrorMessage); // the engine's own checks
+    if (!ErrorMessage.IsEmpty())
+    {
+        OnComplete.ExecuteIfBound(ErrorMessage);
+        return;
+    }
+
+#if UE_SERVER
+    if (bFoundryDraining || !FoundryServer.IsValid())
+    {
+        OnComplete.ExecuteIfBound(TEXT("Server is not accepting players"));
+        return;
+    }
+    // The player waits here until Steam answers (10 s by default).
+    FoundryServer->ValidateSteamPlayer(
+        UGameplayStatics::ParseOption(Options, TEXT("token")),
+        UGameplayStatics::ParseOption(Options, TEXT("steamticket")),
+        FFoundrySteamJoinComplete::CreateWeakLambda(this, [OnComplete](const FFoundrySteamJoinResult& Result)
+        {
+            // Result.OwnerSteamId != Result.SteamId means a borrowed copy (Family Sharing).
+            OnComplete.ExecuteIfBound(Result.bSuccess ? FString() : Result.Error);
+        }));
+#else
+    OnComplete.ExecuteIfBound(FString());
+#endif
+}
+
+// inside InitNewPlayer, once ValidatePlayer has given you FoundryId (step 2)
+const uint64 SteamId = FFoundryFSDKServer::ParseSteamId(FoundryId);
+if (SteamId != 0)
+{
+    SteamPlayers.Add(NewPlayerController, SteamId);
+}
+
+void AMyGameMode::PostLogin(APlayerController* NewPlayer)
+{
+    Super::PostLogin(NewPlayer);
+#if UE_SERVER
+    const uint64* SteamId = SteamPlayers.Find(NewPlayer);
+    if (SteamId != nullptr && FoundryServer.IsValid())
+    {
+        // The player arrived: keep their Steam session until Logout.
+        FoundryServer->ConfirmPlayerJoined(*SteamId);
+    }
+#endif
+}
+
+void AMyGameMode::Logout(AController* Exiting)
+{
+#if UE_SERVER
+    uint64 SteamId = 0;
+    if (FoundryServer.IsValid() && SteamPlayers.RemoveAndCopyValue(Exiting, SteamId))
+    {
+        FoundryServer->NotifyPlayerLeft(SteamId);
+    }
+#endif
+    Super::Logout(Exiting);
+}
+```
+
+Bind `FoundryServer->OnSteamSessionRevoked()` to kick a player Steam withdraws mid-match (ban,
+cancelled ticket, lost license).
+
+An accepted player has 90 seconds to be confirmed, or their Steam session is ended: a join that
+never completes gets no `Logout` and would otherwise keep that SteamID locked out. The window
+covers the client's map load. A player who misses it is refused by `ValidatePlayer` in
+`InitNewPlayer` (claimed SteamID), so pass a longer `JoinTimeoutSeconds` to
+`ValidateSteamPlayer` for a very heavy map.
+
+**The server image needs**, beyond the Dockerfile in section 6:
+
+- `libsteam_api.so` - staged by the engine under
+  `Engine/Binaries/ThirdParty/Steamworks/`; keep it in the image.
+- `steamclient.so` - **not** staged by the engine on Linux. Take it from the Steamworks SDK
+  Redistributable (SteamCMD, app `1007`) and put it in `/home/ueserver/.steam/sdk64/`.
+- `steam_appid.txt` holding your app id, beside the server binary
+  (`<Project>/Binaries/Linux/`). The engine does not write it for a server.
+- A writable home directory (`useradd -m`, as above), outbound access to Steam, and the query
+  port (UDP `27015`) free.
+
+**Limits.**
+
+- Do not add `SteamAuthComponentModuleInterface` to `PacketHandlerComponents`: it opens its own
+  Steam session for the same player and this check then refuses the join.
+- A Steam ticket is **single-use**: a non-seamless travel or a reconnect must fetch a new one with
+  `GetSteamTravelOption(MatchToken)` (`UFMMSSubsystem`'s **Reconnect** does). The engine's own
+  non-seamless server travel resends the old one and is refused, so change maps with seamless travel.
+- A SteamID already on the server is refused until `NotifyPlayerLeft` runs for it, or its
+  unconfirmed join times out.
+
 ---
 
 ## 4. Quickstart — Blueprint
@@ -888,6 +1090,9 @@ FoundryFSDK/
     Public/FoundryFSDKServer.h               # FFoundryFSDKServer: token gate + lifecycle (Server target only)
     Public/FoundryConsoleSubsystem.h         # the Shipping-safe developer console (~)
     Public/FoundrySocialSubsystem.h          # the one social poller the UI kit + your model read
+    Public/FoundryFSDKSteamServer.h          # types for ValidateSteamPlayer (Server target only)
+    Private/FoundryFSDKSteam.cpp             # Steam sign-in, client: LoginWithSteam + the join ticket
+    Private/FoundryFSDKSteamServer.cpp       # Steam sign-in, server: prove the SteamID at join
     Private/FoundryFSDKLauncherHandoff.cpp   # FOUNDRY_IPC: the launcher -> game session handoff
     Private/FoundryFSDKTransport.cpp         # engine HTTP + WebSockets behind the core's transport seams
     Private/FoundryFSDKVerifier.cpp          # OpenSSL RS256 + JWKS (server only)
@@ -914,6 +1119,10 @@ re-vendoring from `fsdk-core`, re-apply that gate — upstream does not carry it
 | `MyGameServer` is not a build target | The engine is a Launcher (binary) install, or the `Server.Target.cs` was added without regenerating project files. |
 | Container exits at once with `Refusing to run with the root privileges` | Run the server as a non-root user (the Dockerfile above). |
 | `foundry package --server`: `Dockerfile not found` / `COPY LinuxServer/` fails | The Dockerfile path is `server.dockerfile` in the config; the build context is `Saved/StagedBuilds/`, so every `COPY` source must live there. |
+| Join refused: `unproven Steam identity` / `Steam support not compiled in` | A claimed SteamID met `ValidatePlayer` without a held Steam session (use `PreLoginAsync`), or the server was built without Steam. Section 3.5. |
+| Join refused: `Steam game server API not initialised` | `OnlineSubsystemSteam` is off on the server, or `libsteam_api.so` / `steamclient.so` / `steam_appid.txt` is missing. Section 3.5. |
+| Join refused: `Steam game server is not logged on to Steam` | No session was created (nothing logs the server on), the logon has not finished, or Steam is unreachable. Section 3.5. |
+| Join refused: `Missing or malformed Steam ticket` | The client travelled without `?steamticket=`: Steam was unavailable, or a custom travel path skipped `GetSteamTravelOption`. |
 
 ## License
 
