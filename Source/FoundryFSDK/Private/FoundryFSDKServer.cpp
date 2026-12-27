@@ -54,6 +54,7 @@ TUniquePtr<FFoundryFSDKServer> FFoundryFSDKServer::Create(const FString& AgonesA
 
 FFoundryFSDKServer::~FFoundryFSDKServer()
 {
+	SteamSessions.Reset(); // ends any Steam sessions (and refuses joins still waiting) while the server is whole
 	if (State != nullptr)
 	{
 		if (State->Server != nullptr)
@@ -167,6 +168,26 @@ bool FFoundryFSDKServer::ValidatePlayer(const FString& MatchToken, FString& OutF
 
 bool FFoundryFSDKServer::ValidatePlayer(const FString& MatchToken, FString& OutFoundryId, FString& OutMatchId,
                                         FString& OutDisplayName, int32& OutTeam)
+{
+	if (!ValidateMatchToken(MatchToken, OutFoundryId, OutMatchId, OutDisplayName, OutTeam))
+	{
+		return false;
+	}
+	const FString Refusal = SteamRefusal(OutFoundryId);
+	if (!Refusal.IsEmpty())
+	{
+		UE_LOG(LogFoundryFSDKServer, Warning, TEXT("ValidatePlayer rejected: %s"), *Refusal);
+		OutFoundryId.Reset();
+		OutMatchId.Reset();
+		OutDisplayName.Reset();
+		OutTeam = -1;
+		return false;
+	}
+	return true;
+}
+
+bool FFoundryFSDKServer::ValidateMatchToken(const FString& MatchToken, FString& OutFoundryId, FString& OutMatchId,
+                                            FString& OutDisplayName, int32& OutTeam)
 {
 	OutFoundryId.Reset();
 	OutMatchId.Reset();

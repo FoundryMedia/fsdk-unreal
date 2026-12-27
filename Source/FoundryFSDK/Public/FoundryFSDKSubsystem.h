@@ -3,6 +3,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "HAL/ThreadSafeCounter.h"
 #include "Containers/Ticker.h"
 #include "Subsystems/GameInstanceSubsystem.h"
 #include "FoundryFSDKSubsystem.generated.h"
@@ -174,6 +175,9 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FFoundryFsdkMyTicketEvent, EFoundry
 // Auth completion delegates - broadcast on the GAME THREAD.
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FFoundryLoginEvent, EFoundryFsdkResult, Result, const FString&, DisplayName);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE(FFoundryLoggedOutEvent);
+/** LoginWithSteam's answer. Error is empty on success and safe to show. */
+DECLARE_DYNAMIC_DELEGATE_TwoParams(FFoundrySteamLoginDelegate, bool, bSuccess, const FString&, Error);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE(FFoundrySteamSessionChangedEvent);
 
 /** Blueprint-facing chat channel, mirrors fsdk_chat_channel from the C ABI.
  *  Every channel is a room subscription MULTIPLEXED over the one realtime
@@ -1223,6 +1227,68 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Foundry|Auth")
 	void SetPlayerToken(const FString& PlayerToken);
 
+	// ── Steam sign-in (bodies in FoundryFSDKSteam.cpp) ──────────────────────────
+
+	/**
+	 * Sign in as the local Steam user: one call. Needs OnlineSubsystemSteam enabled and the game slug
+	 * (Project Settings > Foundry UI > Game Slug). Re-exchanges before the token expires and after a
+	 * matchmaking 401. The first sign-in also fires OnLoginComplete, renewals do not. A call while one runs joins it.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Foundry|Auth", meta = (AutoCreateRefTerm = "OnComplete"))
+	void LoginWithSteam(const FFoundrySteamLoginDelegate& OnComplete);
+
+	/** LoginWithSteam for C++. */
+	void LoginWithSteam(TFunction<void(bool bSuccess, const FString& Error)> OnComplete = nullptr);
+
+	/**
+	 * "?steamticket=<hex>" to append to the travel URL when MatchToken belongs to a Steam player, else empty.
+	 * UFMMSSubsystem does this itself; call it only if your game travels on its own. Each call makes a new
+	 * single-use ticket. Never log the result.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Foundry|Auth")
+	FString GetSteamTravelOption(const FString& MatchToken) const;
+
+	/** A renewal came back as a NEW match identity (the old token had expired): tickets queued or matched
+	 *  under the old one are gone, so queue again. */
+	UPROPERTY(BlueprintAssignable, Category = "Foundry|Auth")
+	FFoundrySteamSessionChangedEvent OnSteamSessionChanged;
+
+private:
+	UFUNCTION()
+	void HandleSteamRequestMatch(EFoundryFsdkResult Result);
+	UFUNCTION()
+	void HandleSteamPollMatch(EFoundryFsdkResult Result, EFoundryMatchStatus Status, FFoundryTicketWait Wait);
+	UFUNCTION()
+	void HandleSteamConnection(EFoundryFsdkResult Result, FFoundryConnection Connection);
+	UFUNCTION()
+	void HandleSteamLoggedOut();
+
+	void StartSteamExchange();
+	void PostSteamSession(const FString& Body, const FString& Slug, bool bSentTicket);
+	void RequestSteamWebApiTicket(const FString& Slug);
+	void ApplySteamSession(const FString& Token, int32 ExpiresIn, const FString& PlayerId, const FString& DisplayName);
+	/** Install the exchanged token in the core from a worker (the game thread must not wait on the core lock). */
+	void SetSteamPlayerToken(const FString& Token, TFunction<void(bool bSet)> OnDone);
+	void FinishSteamExchange(bool bSuccess, const FString& Error);
+	void ScheduleSteamRefresh(float DelaySeconds);
+	/** Forget the Steam session (another token is taking over, or teardown). */
+	void StopSteamSession();
+	void RefreshSteamOnUnauthorized(EFoundryFsdkResult Result);
+
+	TArray<TFunction<void(bool, const FString&)>> SteamLoginWaiters;
+	bool bSteamExchangeInFlight = false;
+	bool bSteamSession = false;    // the current player token came from the Steam exchange
+	// Bumped by StopSteamSession: a stale exchange is dropped. Shared so the worker installing a token can read it.
+	TSharedRef<FThreadSafeCounter, ESPMode::ThreadSafe> SteamEpoch = MakeShared<FThreadSafeCounter, ESPMode::ThreadSafe>();
+	uint32 SteamTicketSerial = 0;  // pairs a Web API ticket callback with its timeout
+	int32 SteamRefreshStrikes = 0; // back-off ladder for a failing re-exchange
+	double SteamRetryNotBefore = 0.0; // FPlatformTime: a matchmaking 401 starts no exchange before this
+	FString SteamPlayerToken;      // the exchange's current token, sent back on renewal; never log it
+	uint32 SteamLoginSerial = 0;   // bumped by LoginWithSteam; an older automatic sign-in's result is dropped
+	FString ClientApiBaseUrl;      // InitializeClient's BaseUrl; empty = the default api host
+	FTSTicker::FDelegateHandle SteamRefreshTickHandle;
+
+public:
 	// ── FID-embedded in-game auth (OPT-IN build: FOUNDRY_FSDK_FID_AUTH=1) ────────
 	// Declared ALWAYS (UHT forbids a UFUNCTION inside a non-editor #if), but their
 	// BODIES + the underlying fsdk_login/keyring machinery compile ONLY when

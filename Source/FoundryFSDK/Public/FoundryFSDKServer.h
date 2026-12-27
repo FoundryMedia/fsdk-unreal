@@ -14,6 +14,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "FoundryFSDKSteamServer.h"
 
 #if UE_SERVER
 
@@ -91,6 +92,10 @@ public:
 	 * Validate a joining player's match token (the admission gate). Returns true to
 	 * ADMIT (fills OutFoundryId / OutMatchId with the verified identity); false to
 	 * DROP (bad signature, expired, wrong audience/match, or no verifier).
+	 *
+	 * A Steam player whose SteamID is only claimed (subject "steam:<id>~<nonce>") is DROPPED too, unless
+	 * ValidateSteamPlayer has had Steam accept that exact subject and the session is still held. All three
+	 * overloads apply this. Admit such players from PreLoginAsync with ValidateSteamPlayer.
 	 */
 	bool ValidatePlayer(const FString& MatchToken, FString& OutFoundryId, FString& OutMatchId);
 
@@ -108,10 +113,49 @@ public:
 	/** Agones Shutdown(); the orchestrator reclaims the box. */
 	void Shutdown();
 
+	// ── Steam sign-in (bodies in FoundryFSDKSteamServer.cpp) ────────────────────
+
+	/**
+	 * ValidatePlayer plus, for a player who signed in with Steam (subject "steam:..."), Steam's own proof:
+	 * BeginAuthSession for exactly that SteamID, then wait for Steam's answer. Use it from PreLoginAsync.
+	 * Completion runs exactly once, on the game thread; for a non-Steam player it runs before this returns.
+	 *
+	 * @param SteamTicketHex the client's ?steamticket= URL option (ignored for a non-Steam player).
+	 * @param TimeoutSeconds how long to wait for Steam before refusing.
+	 * @param JoinTimeoutSeconds how long an accepted player has to reach ConfirmPlayerJoined before the
+	 *        Steam session is ended, so a join that never completes cannot keep the SteamID locked out.
+	 *        It covers the client's map load: ValidatePlayer (InitNewPlayer) refuses a claimed subject
+	 *        once it has run out.
+	 */
+	void ValidateSteamPlayer(const FString& MatchToken, const FString& SteamTicketHex,
+	                         FFoundrySteamJoinComplete Completion, float TimeoutSeconds = 10.0f,
+	                         float JoinTimeoutSeconds = 90.0f);
+
+	/** The accepted player is in the game and Logout will run for them: call from PostLogin. False when there
+	 *  is no session to keep (the join window already closed, or SteamId is 0). */
+	bool ConfirmPlayerJoined(uint64 SteamId);
+
+	/** End the player's Steam session. Call from Logout; 0 (not a Steam player) is ignored. */
+	void NotifyPlayerLeft(uint64 SteamId);
+
+	/** The SteamID in a match token subject (FoundryId), or 0 when the player is not a Steam player. */
+	static uint64 ParseSteamId(const FString& FoundryId);
+
+	/** Fires when Steam withdraws a player it had accepted. */
+	FFoundrySteamSessionRevoked& OnSteamSessionRevoked();
+
 private:
 	FFoundryFSDKServer() = default;
 
+	class FFoundrySteamSessions& EnsureSteamSessions();
+	/** The signature/expiry/match check alone, without the claimed-Steam-identity gate. */
+	bool ValidateMatchToken(const FString& MatchToken, FString& OutFoundryId, FString& OutMatchId,
+	                        FString& OutDisplayName, int32& OutTeam);
+	/** Why Subject may not be admitted on its match token alone; empty when it may. */
+	FString SteamRefusal(const FString& Subject) const;
+
 	FFsdkServerState* State = nullptr;
+	TSharedPtr<class FFoundrySteamSessions, ESPMode::ThreadSafe> SteamSessions;
 };
 
 #endif // UE_SERVER

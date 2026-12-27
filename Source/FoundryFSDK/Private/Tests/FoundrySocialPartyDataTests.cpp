@@ -14,6 +14,7 @@
 #include "FoundrySocialConvert.h"
 #include "FoundrySocialSubsystem.h"
 #include "Misc/AutomationTest.h"
+#include "UObject/Package.h" // GetTransientPackage as a UObject (not transitive in a game target)
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FFoundrySocialPartyConvertTest, "FoundryFSDK.Social.PartyConvert",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ClientContext | EAutomationTestFlags::ProductFilter)

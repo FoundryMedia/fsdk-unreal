@@ -664,9 +664,12 @@ void UFMMSSubsystem::HandleConnection(EFoundryFsdkResult Result, FFoundryConnect
 			NameOption = FString::Printf(TEXT("?Name=%s"), *SessionName);
 		}
 	}
+	// A Steam player's server also checks a Steam ticket at join; empty for everyone else.
+	const FString SteamOption = Fsdk() ? Fsdk()->GetSteamTravelOption(Connection.MatchToken) : FString();
 	// The URL carries the match token AND the endpoint - do NOT log it.
-	const FString Url = FString::Printf(TEXT("%s:%d?token=%s%s"),
-	                                    *Connection.Ip, Connection.Port, *Connection.MatchToken, *NameOption);
+	const FString Url = FString::Printf(TEXT("%s:%d?token=%s%s%s"),
+	                                    *Connection.Ip, Connection.Port, *Connection.MatchToken, *SteamOption,
+	                                    *NameOption);
 	// The party sees "In match" from the moment this client leaves for the server (also the Reconnect path:
 	// both resolve through here). Cleared in NotifyMatchEnded / Cancel / a refused join.
 	FlagPartyInMatch(GI, true);
