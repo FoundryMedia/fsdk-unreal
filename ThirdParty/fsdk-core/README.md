@@ -21,8 +21,9 @@ Why this instead of a prebuilt lib:
 - **The engine owns the network + TLS.** fsdk-core bakes in no HTTP stack; it
   exposes a transport seam (`fsdk_set_http_transport`). The module installs a
   transport backed by the engine's HTTP module (`FoundryFSDKTransport.cpp`).
-- **Client-only.** Only the client translation units are vendored — the
-  server/Agones/token-verify code is deliberately absent from the player binary.
+- **Client-only in the player binary.** The server and token-verify units are vendored
+  beside the client ones, but compile only into server targets (`FOUNDRY_FSDK_SERVER`);
+  a player build contains none of that code. The file list above shows the client units only.
 
 `FoundryFSDK.Build.cs` adds `Private/FsdkCore/include` and `Private/FsdkCore` to the
 include path. To refresh the vendored copy, re-copy those files from the
